@@ -2,6 +2,7 @@
 
 from typing import Any, Dict, List, Optional
 from urllib.parse import urlsplit
+import uuid
 
 from encoding_dsv4 import (
     eos_token,
@@ -12,6 +13,18 @@ from encoding_dsv4 import (
 
 class CompletionParseError(ValueError):
     """Raised when a completed model response violates the output contract."""
+
+
+def resolve_max_tokens(request: Dict[str, Any], configured_limit: int) -> int:
+    """Resolve Chat/Responses token fields without exceeding the server limit."""
+    requested = request.get("max_tokens", request.get("max_output_tokens"))
+    if requested is None:
+        return configured_limit
+    try:
+        requested = int(requested)
+    except (TypeError, ValueError):
+        return configured_limit
+    return max(1, min(requested, configured_limit))
 
 
 def normalize_request_path(raw_path: str) -> str:
@@ -53,60 +66,117 @@ def build_models_payload(model_id: str) -> Dict[str, Any]:
     }
 
 
+def build_responses_output(parsed: Dict[str, Any]) -> List[Dict[str, Any]]:
+    output = []
+    content = parsed.get("content", "")
+    tool_calls = parsed.get("tool_calls", [])
+
+    if content or not tool_calls:
+        output.append(
+            {
+                "type": "message",
+                "id": f"msg_{uuid.uuid4().hex[:16]}",
+                "role": "assistant",
+                "status": "completed",
+                "content": [
+                    {"type": "output_text", "text": content, "annotations": []}
+                ],
+            }
+        )
+
+    for tool_call in tool_calls:
+        function = tool_call.get("function", {})
+        output.append(
+            {
+                "type": "function_call",
+                "id": f"fc_{uuid.uuid4().hex[:16]}",
+                "call_id": tool_call.get("id") or f"call_{uuid.uuid4().hex[:16]}",
+                "name": function.get("name", ""),
+                "arguments": function.get("arguments", "{}"),
+                "status": "completed",
+            }
+        )
+    return output
+
+
 def build_responses_sse_events(payload: Dict[str, Any]) -> List[Dict[str, Any]]:
     """Build a buffered Responses API event stream for Codex clients."""
-    item = payload["output"][0]
-    part = item["content"][0]
-    text = payload.get("output_text", "")
     created_response = dict(payload)
     created_response["status"] = "in_progress"
     created_response["output"] = []
     created_response["output_text"] = ""
 
-    events = [
-        {"type": "response.created", "response": created_response},
-        {
-            "type": "response.output_item.added",
-            "output_index": 0,
-            "item": item,
-        },
-        {
-            "type": "response.content_part.added",
-            "item_id": item["id"],
-            "output_index": 0,
-            "content_index": 0,
-            "part": part,
-        },
-        {
-            "type": "response.output_text.delta",
-            "item_id": item["id"],
-            "output_index": 0,
-            "content_index": 0,
-            "delta": text,
-            "logprobs": [],
-        },
-        {
-            "type": "response.output_text.done",
-            "item_id": item["id"],
-            "output_index": 0,
-            "content_index": 0,
-            "text": text,
-            "logprobs": [],
-        },
-        {
-            "type": "response.content_part.done",
-            "item_id": item["id"],
-            "output_index": 0,
-            "content_index": 0,
-            "part": part,
-        },
-        {
-            "type": "response.output_item.done",
-            "output_index": 0,
-            "item": item,
-        },
-        {"type": "response.completed", "response": payload},
-    ]
+    events = [{"type": "response.created", "response": created_response}]
+    for output_index, item in enumerate(payload["output"]):
+        events.append(
+            {
+                "type": "response.output_item.added",
+                "output_index": output_index,
+                "item": item,
+            }
+        )
+        if item["type"] == "message":
+            part = item["content"][0]
+            text = part.get("text", "")
+            events.extend(
+                [
+                    {
+                        "type": "response.content_part.added",
+                        "item_id": item["id"],
+                        "output_index": output_index,
+                        "content_index": 0,
+                        "part": part,
+                    },
+                    {
+                        "type": "response.output_text.delta",
+                        "item_id": item["id"],
+                        "output_index": output_index,
+                        "content_index": 0,
+                        "delta": text,
+                        "logprobs": [],
+                    },
+                    {
+                        "type": "response.output_text.done",
+                        "item_id": item["id"],
+                        "output_index": output_index,
+                        "content_index": 0,
+                        "text": text,
+                        "logprobs": [],
+                    },
+                    {
+                        "type": "response.content_part.done",
+                        "item_id": item["id"],
+                        "output_index": output_index,
+                        "content_index": 0,
+                        "part": part,
+                    },
+                ]
+            )
+        elif item["type"] == "function_call":
+            events.extend(
+                [
+                    {
+                        "type": "response.function_call_arguments.delta",
+                        "item_id": item["id"],
+                        "output_index": output_index,
+                        "delta": item["arguments"],
+                    },
+                    {
+                        "type": "response.function_call_arguments.done",
+                        "item_id": item["id"],
+                        "output_index": output_index,
+                        "arguments": item["arguments"],
+                    },
+                ]
+            )
+        events.append(
+            {
+                "type": "response.output_item.done",
+                "output_index": output_index,
+                "item": item,
+            }
+        )
+    events.append({"type": "response.completed", "response": payload})
     for sequence_number, event in enumerate(events):
         event["sequence_number"] = sequence_number
     return events
